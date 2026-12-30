@@ -1,17 +1,17 @@
-name: Build LineageOS 22.2 for miami
+name: Build SeniorOS (LineageOS 22.2 for miami)
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "sync = tylko pobierz źródła · build = sync + kompilacja"
+        description: "build = kompilacja · sync = tylko pobranie źródeł"
         default: build
         type: choice
         options:
           - build
           - sync
       variant:
-        description: "Typ kompilacji"
+        description: "Wariant kompilacji"
         default: userdebug
         type: choice
         options:
@@ -20,18 +20,34 @@ on:
           - eng
 
 concurrency:
-  group: los22-miami
+  group: senioros-miami
   cancel-in-progress: false
+
+env:
+  LOS_DIR: /home/runner/work/los
+  CCACHE_DIR: /home/runner/work/los/.ccache
+  CCACHE_EXEC: /usr/bin/ccache
+  CCACHE_COMPRESS: "true"
+  CCACHE_COMPRESSLEVEL: "6"
+  CCACHE_MAXSIZE: "8G"
+  CCACHE_BASEDIR: /home/runner/work/los
+  CCACHE_SLOPPINESS: "time_macros,include_file_mtime,include_file_ctime"
+  USE_CCACHE: "1"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
-      - name: Zwolnij miejsce na dysku i utwórz swap
+      - name: Pobierz repozytorium z modyfikacjami SeniorOS
+        uses: actions/checkout@v4
+        with:
+          path: senioros-config
+
+      - name: Zwolnij miejsce na dysku i utwórz 16 GB swap
         uses: easimon/maximize-build-space@v10
         with:
-          root-reserve-mb: 4096
+          root-reserve-mb: 2048
           swap-size-mb: 16384
           remove-dotnet: "true"
           remove-android: "true"
@@ -40,12 +56,16 @@ jobs:
           remove-docker-images: "true"
           build-mount-path: /home/runner/work/los
 
-      - name: Pobierz repozytorium (z workflow)
-        uses: actions/checkout@v4
-        with:
-          path: repo-config
+      - name: Przygotuj katalog na źródła LineageOS
+        run: mkdir -p "$LOS_DIR"
 
-      - name: Zainstaluj zależności budowania
+      - name: Zainstaluj Javę 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Zainstaluj zależności i narzędzie repo
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
@@ -53,41 +73,44 @@ jobs:
             git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev \
             libelf-dev liblz4-tool libsdl1.2-dev libssl-dev libxml2 \
             libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc \
-            zip zlib1g-dev python3 python-is-python3 openjdk-21-jdk-headless
+            zip zlib1g-dev python3 python-is-python3
           mkdir -p ~/bin
           curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
           echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.email "ci@senioros.local"
+          git config --global user.name "SeniorOS CI"
+          git config --global color.ui false
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
 
-      - name: Przywróć ccache
+      - name: Przywróć ccache z poprzednich buildów
         uses: actions/cache@v4
         with:
           path: /home/runner/work/los/.ccache
-          key: ccache-los22-miami-${{ github.run_id }}
-          restore-keys: ccache-los22-miami-
+          key: ccache-miami-${{ github.run_id }}
+          restore-keys: |
+            ccache-miami-
 
-      - name: Inicjalizacja repo
+      - name: Inicjalizacja repo LineageOS 22.2
         working-directory: /home/runner/work/los
         run: |
-          git config --global user.email "ci@local"
-          git config --global user.name "ci"
-          git config --global color.ui false
           repo init --depth=1 -u https://github.com/LineageOS/android.git -b lineage-22.2 --git-lfs
 
-      - name: Synchronizacja źródeł (płytka)
+      - name: Synchronizacja źródeł (płytka, -j4)
         working-directory: /home/runner/work/los
         run: |
-          repo sync -c --no-clone-bundle --no-tags --optimized-fetch -j"$(nproc)"
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch -j4
 
-      - name: Przygotuj kod specyficzny dla urządzenia (breakfast)
-        working-directory: /home/runner/work/los
-        env:
-          BUILD_VARIANT: ${{ inputs.variant }}
+      - name: Zastosuj modyfikacje SeniorOS
+        if: ${{ inputs.mode == 'build' }}
         run: |
-          source build/envsetup.sh
-          breakfast miami "$BUILD_VARIANT"
+          if [ -f "$GITHUB_WORKSPACE/senioros-config/scripts/apply_senior_tweaks.sh" ]; then
+            bash "$GITHUB_WORKSPACE/senioros-config/scripts/apply_senior_tweaks.sh" "$LOS_DIR"
+          else
+            echo "Brak skryptu senior tweaks – buduję czysty LineageOS."
+          fi
 
-      - name: Zbuduj ROM (tylko gdy mode = build)
+      - name: Przygotuj urządzenie miami (breakfast)
         if: ${{ inputs.mode == 'build' }}
         working-directory: /home/runner/work/los
         env:
@@ -95,14 +118,39 @@ jobs:
         run: |
           source build/envsetup.sh
           breakfast miami "$BUILD_VARIANT"
-          mka bacon -j"$(nproc)"
 
-      - name: Przesłanie artefaktów
+      - name: Kompilacja ROM (-j4, timeout 5,5 h dla zapisu ccache)
+        if: ${{ inputs.mode == 'build' }}
+        working-directory: /home/runner/work/los
+        env:
+          BUILD_VARIANT: ${{ inputs.variant }}
+        run: |
+          set +e
+          timeout --signal=SIGTERM 330m bash -c '
+            source build/envsetup.sh &&
+            breakfast miami "$BUILD_VARIANT" &&
+            m bacon -j4
+          '
+          EXIT_CODE=$?
+          set -e
+          if [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 143 ]; then
+            echo "::warning::Przerwano po 5,5 h, aby zdążyć zapisać ccache. Uruchom workflow ponownie – kompilacja dokończy się szybciej z cache."
+            exit 1
+          fi
+          exit "$EXIT_CODE"
+
+      - name: Statystyki ccache
+        if: always()
+        run: ccache -s
+
+      - name: Wyślij gotowy ROM jako artefakt
+        if: ${{ inputs.mode == 'build' && success() }}
         uses: actions/upload-artifact@v4
         with:
-          name: lineage-22.2-miami-${{ inputs.variant }}
+          name: SeniorOS-miami-${{ inputs.variant }}-${{ github.run_number }}
           path: |
             /home/runner/work/los/out/target/product/miami/lineage-*.zip
             /home/runner/work/los/out/target/product/miami/boot.img
             /home/runner/work/los/out/target/product/miami/recovery.img
           if-no-files-found: warn
+          retention-days: 7
